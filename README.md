@@ -14,6 +14,8 @@ TP « Industrialisation de l'IA dans le cloud » (YNOV M2 Data & IA) :
   `ghcr.io`, fichiers de collaboration.
 - **Séance 4** : données réelles de l'ERP via MongoDB, environnements Docker de test et de
   prod, orchestration du réentraînement.
+- **Séances 5 et 6** : flux temps réel (RabbitMQ) et tableau de préparation des livraisons
+  du jour pour le logisticien.
 
 Le notebook d'origine (`project_test_v1_final_final2.ipynb`) génère des données, les nettoie,
 entraîne une régression logistique et prédit. Ici, chaque responsabilité a son module, son
@@ -49,14 +51,15 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/predictions -Header
 ```
 
 Configuration par variables d'environnement (voir `.env.example`) : `APP_ENV`, `MODEL_VERSION`,
-`ARTIFACTS_DIR`, `ORDERS_DB_PATH`, `PREDICTION_THRESHOLD`, `API_KEYS_FILE`, `EXPOSE_API_DOCS`.
+`ARTIFACTS_DIR`, `ORDERS_DB_PATH`, `PREDICTION_THRESHOLD`, `API_KEYS_FILE`, `EXPOSE_API_DOCS`,
+`RABBITMQ_URL` (flux temps réel, désactivé si vide).
 
 ### Image publiée (sans cloner le dépôt)
 
 Chaque version taggée est publiée sur le GitHub Container Registry :
 
 ```bash
-docker pull ghcr.io/hugo31620/eligibilite-livraison-express:1.1.2
+docker pull ghcr.io/hugo31620/eligibilite-livraison-express:1.2.0
 ```
 
 ### Avec Docker (topologie de production, ADR-0003 et ADR-0006)
@@ -71,10 +74,10 @@ curl http://localhost:8080/health
 Seul le port **8080** du proxy est ouvert. L'API (8000) n'est joignable que depuis le
 réseau interne. `/docs` et `/openapi.json` n'existent pas.
 
-### Environnement de test : données de l'ERP (ADR-0008, ADR-0009)
+### Environnement de test : données de l'ERP et flux temps réel (ADR-0008 à ADR-0010)
 
-MongoDB (base analytique), le simulateur ERP fourni (`erp/`), l'API, le proxy et
-l'orchestrateur de réentraînement :
+MongoDB (base analytique), le simulateur ERP fourni (`erp/`), l'API, le proxy,
+l'orchestrateur de réentraînement, RabbitMQ et le tableau du logisticien :
 
 ```powershell
 express-apikey create --name testeur --role admin --days 7     # crée secrets/api_keys.json
@@ -83,8 +86,14 @@ docker compose -f docker-compose.test.yml logs erp-simulator   # attendre « His
 docker compose -f docker-compose.test.yml run --rm trainer     # entraîne le modèle 1.0.0 sur l'ERP
 curl.exe http://localhost:8081/health/ready                    # {"status":"ready", ...}
 docker compose -f docker-compose.test.yml logs -f retrainer    # publie 1.1.0, 1.2.0... au fil des lots
+start http://localhost:8090                                    # tableau du logisticien, en direct
+start http://localhost:15672                                   # console RabbitMQ (livraison / livraison)
 docker compose -f docker-compose.test.yml down -v              # tout supprimer
 ```
+
+Le tableau attend que le modèle existe (étape `trainer`), puis se remplit au rythme du
+simulateur. Une commande envoyée par `POST /v1/orders` (proxy `:8081`) y apparaît aussi,
+dans la journée du jour.
 
 ### Environnement de production
 
@@ -165,31 +174,46 @@ En prod, la collection `orders` est alimentée par l'ETL de l'entreprise, pas pa
 | docker-compose de test et de prod | [`docker-compose.test.yml`](docker-compose.test.yml) (simulateur ERP, MongoDB ouvert en local) et [`docker-compose.prod.yml`](docker-compose.prod.yml) (authentification, moindre privilège, secrets, image épinglée) |
 | Orchestrateur de réentraînement | `express-retrain --watch` (service `retrainer`) : réentraîne au-delà de `RETRAIN_MIN_NEW_ORDERS` nouvelles commandes et publie la version mineure suivante **sans la servir** ([ADR-0009](docs/adr/ADR-0009-orchestration-reentrainement.md)) |
 
+## Ce qui est livré (séances 5 et 6)
+
+| Élément | Solution technique |
+|---|---|
+| Choix de l'architecture de flux | **Micro-batching** pour détecter les commandes de l'ERP (MongoDB seul : pas de CDC possible) puis **RabbitMQ en Publisher / Consumer** pour les acheminer ([ADR-0010](docs/adr/ADR-0010-streaming-preparation-livraisons.md)) |
+| Publieurs | `express-erp-feed --watch` (service `erp-feed`) et `POST /v1/orders`, qui tient désormais la promesse du contrat : persistance **puis** mise en file |
+| Consommateur | Service `logistics` : prédiction par le modèle en service, classement express / standard, tableau du jour |
+| Interface du logisticien | Page web (`:8090`) mise à jour en direct par **Server-Sent Events** : commandes du jour, express à préparer en premier, ruptures de stock, bouton « Préparée » |
+| Fiabilité | Files quorum durables, messages persistants, publication confirmée, `auto_ack=False`, file de messages morts, reprise du flux ERP à la dernière commande publiée, tableau idempotent |
+| Tests | Événements, tableau, flux ERP, adaptateurs RabbitMQ sans courtier, source MongoDB (`mongomock`), interface, et **vrai RabbitMQ** en CI (`RABBITMQ_TEST_URL`) |
+
 Volontairement **non fait** (YAGNI) : déploiement continu vers Azure, Airflow (une seule tâche,
-voir ADR-0009), `BlobModelRepository`, MLflow, historique des prédictions, flux temps réel, `/metrics`.
-La « mise en file d'attente » de `POST /v1/orders` n'est pas implémentée : la commande est
-persistée et acceptée (202) ; la file arrive avec le batch / temps réel (séances 5 et 6).
+voir ADR-0009), `BlobModelRepository`, MLflow, historique des prédictions, `/metrics`
+(séance 7), persistance du tableau du logisticien et *transactional outbox* (limites
+documentées dans l'ADR-0010).
 
 ## Architecture
 
 ```text
 src/eligibilite_livraison/
-├── domain/            # Cœur métier : OrderFeatures, Prediction, erreurs, liste des variables
-├── abstractions/      # Ports (ABC) : OrderStore, ModelReader/Writer, DatasetSource, ApiKeyStore
+├── domain/            # Cœur métier : OrderFeatures, Prediction, OrderReceived, DeliveryTask...
+├── abstractions/      # Ports (ABC) : OrderStore, ModelReader/Writer, DatasetSource, ApiKeyStore,
+│                      # OrderEventPublisher/Consumer, NewOrderSource
 ├── infrastructure/
 │   ├── dev/           # Adaptateurs locaux : SqliteOrderStore, FileModelRepository, JsonFileApiKeyStore
 │   ├── erp/           # Couche anti-corruption : format de l'ERP → vocabulaire du domaine
-│   ├── mongo/         # Test / prod : MongoOrderStore, MongoErpDatasetSource
+│   ├── mongo/         # Test / prod : MongoOrderStore, MongoErpDatasetSource, MongoErpNewOrderSource
+│   ├── rabbitmq/      # Flux temps réel : publieur, consommateur, files (ADR-0010)
 │   └── factory.py     # Choix des adaptateurs selon APP_ENV (dev → SQLite, test / prod → MongoDB)
 ├── data/              # SyntheticDatasetSource, étiquetage métier, règles qualité + nettoyage
 ├── ml/                # Pipeline sklearn, métriques, TrainingService, RetrainingService
 ├── services/          # EligibilityPredictor, PredictorProvider, OrderCollectionService,
-│                      # AuthenticationService, model card
+│                      # AuthenticationService, model card, ErpOrderFeed, DeliveryBoard
 ├── api/               # App FastAPI, routes, schémas, erreurs, contrôle d'accès (security.py)
+├── logistics_ui/      # Tableau du logisticien : consommateur RabbitMQ + page web (SSE)
 ├── container.py       # Racine de composition (assemble les briques)
 ├── config.py          # Settings depuis l'environnement
 ├── cli.py             # express-train
 ├── retrain_cli.py     # express-retrain [--watch]  (orchestrateur, ADR-0009)
+├── erp_feed_cli.py    # express-erp-feed [--watch] (publieur du flux ERP, ADR-0010)
 └── apikey_cli.py      # express-apikey create / list / revoke
 ```
 
@@ -217,12 +241,12 @@ connaît `domain`. L'API et les services ne savent jamais qu'il y a SQLite ou un
 | **S** — une raison de changer | Une classe = un rôle : `TrainingService` orchestre, `compute_metrics` mesure, `FileModelRepository` stocke, `EligibilityPredictor` prédit. Les routes ne contiennent aucune logique. |
 | **O** — ouvert / fermé | Nouvel environnement ou stockage = nouvelle classe + une ligne dans `factory.py`, sans modifier l'existant. |
 | **L** — substitution | Tout `OrderStore` / `ModelRepository` est interchangeable : `tests/integration/test_order_store.py` est un test de contrat rejoué sur chaque adaptateur. |
-| **I** — ségrégation des interfaces | `ModelReader` (API) et `ModelWriter` (entraînement) sont séparés : l'API ne peut pas écrire de modèle. |
+| **I** — ségrégation des interfaces | `ModelReader` (API) et `ModelWriter` (entraînement) sont séparés : l'API ne peut pas écrire de modèle. `OrderEventPublisher` et `OrderEventConsumer` aussi : l'API ne peut que publier. |
 | **D** — inversion des dépendances | Services et API dépendent des ABC de `abstractions/` ; `container.py` est le seul endroit qui connaît les classes concrètes. |
 | **DRY** | Variables définies une fois (`features.py`) ; règles qualité déclarées une fois (`COLUMN_RULES`) et partagées par validation et nettoyage ; contraintes de la commande portées par un seul modèle Pydantic, utilisé par l'API, le stockage et le modèle. |
 | **YAGNI** | Rien qui ne soit demandé par le contrat de la séance 1 (voir « non fait »). Pas de framework d'injection, pas d'ORM, pas de couche de cache. |
 | **Clean Code** | Noms parlants, fonctions courtes, pas de variable globale mutable, erreurs typées avec code stable, pas de `print` dans le code métier (logging), types partout, `ruff` propre. |
-| **Design patterns** | *Repository* (`OrderStore`, `ModelRepository`), *Strategy* (`DatasetSource`), *Factory* (`build_infrastructure`, `create_app`), *Dependency Injection* (constructeurs + `Depends`), *Adapter* (`infrastructure/`), *Provider* à chargement paresseux (`PredictorProvider`). |
+| **Design patterns** | *Repository* (`OrderStore`, `ModelRepository`), *Strategy* (`DatasetSource`), *Factory* (`build_infrastructure`, `create_app`), *Dependency Injection* (constructeurs + `Depends`), *Adapter* (`infrastructure/`), *Provider* à chargement paresseux (`PredictorProvider`), *Publisher / Consumer* et *Observer* (`DeliveryBoard` → SSE). |
 
 ## Choix à connaître
 
@@ -253,10 +277,11 @@ connaît `domain`. L'API et les services ne savent jamais qu'il y a SQLite ou un
 | [0007](docs/adr/ADR-0007-securiser-acces-aux-donnees.md) | Accès à la donnée : rôles et clés d'API |
 | [0008](docs/adr/ADR-0008-source-donnees-erp-mongodb.md) | Données de l'ERP depuis MongoDB (base analytique) plutôt que PostgreSQL (production) |
 | [0009](docs/adr/ADR-0009-orchestration-reentrainement.md) | Réentraînement planifié par `express-retrain`, mise en service manuelle |
+| [0010](docs/adr/ADR-0010-streaming-preparation-livraisons.md) | Flux temps réel : micro-batching sur l'ERP, RabbitMQ Publisher / Consumer, tableau du logisticien |
 
 ## Tests
 
-`pytest` lance 229 tests :
+`pytest` lance 299 tests :
 
 - validation du contrat de commande et qualité des données ;
 - entraînement de bout en bout et adaptateurs de stockage ;
@@ -266,10 +291,13 @@ connaît `domain`. L'API et les services ne savent jamais qu'il y a SQLite ou un
 - model card et batch ;
 - **conformité de l'API générée avec `openapi.yml`** (`tests/api/test_contract.py`) ;
 - traduction des données ERP, entraînement et prédiction sur ces données, réentraînement ;
-- contrat `OrderStore` sur SQLite, MongoDB en mémoire (`mongomock`) et vrai MongoDB.
+- contrat `OrderStore` sur SQLite, MongoDB en mémoire (`mongomock`) et vrai MongoDB ;
+- flux temps réel : format des messages, tableau du logisticien (tri, idempotence,
+  rétention), flux ERP (reprise après panne), adaptateurs RabbitMQ, interface web.
 
-Les tests sur un vrai MongoDB ne tournent que si `MONGO_TEST_URI` est défini (CI, ou en local
-avec le compose de test : `$env:MONGO_TEST_URI="mongodb://localhost:27018"; pytest`).
+Les tests sur un vrai MongoDB ou un vrai RabbitMQ ne tournent que si `MONGO_TEST_URI` ou
+`RABBITMQ_TEST_URL` est défini (CI, ou en local avec le compose de test :
+`$env:MONGO_TEST_URI="mongodb://localhost:27018"; $env:RABBITMQ_TEST_URL="amqp://livraison:livraison@localhost:5673/%2F"; pytest`).
 
 Qualité du code : `ruff check .`
 

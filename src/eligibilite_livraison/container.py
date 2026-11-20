@@ -25,7 +25,7 @@ def build_container(settings: Settings | None = None) -> AppContainer:
     return AppContainer(
         settings=settings,
         order_store=infrastructure.order_store,
-        orders=OrderCollectionService(infrastructure.order_store),
+        orders=OrderCollectionService(infrastructure.order_store, infrastructure.event_publisher),
         predictors=PredictorProvider(
             infrastructure.model_repository,
             settings.model_version,

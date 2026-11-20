@@ -6,7 +6,9 @@
 #     (lecture de « orders », écriture dans « api_orders » seulement : deploy/mongo/) ;
 #   - pas de simulateur : la collection « orders » est alimentée par l'ETL de l'entreprise ;
 #   - secrets fournis à l'exécution par .env.prod (hors Git, modèle : .env.prod.example) ;
-#   - /docs coupé, conteneurs en lecture seule, sans capacités Linux.
+#   - /docs coupé, conteneurs en lecture seule, sans capacités Linux ;
+#   - flux temps réel (ADR-0010) : RabbitMQ authentifié et sans port publié, tableau du
+#     logisticien joignable depuis la machine hôte seulement (127.0.0.1).
 #
 # Usage :
 #   cp .env.prod.example .env.prod   # puis remplir les secrets
@@ -28,6 +30,10 @@ x-app-env: &app-env
   MONGO_URI: mongodb://${MONGO_APP_USER:?}:${MONGO_APP_PASSWORD:?}@mongodb:27017/livraison_express?authSource=livraison_express
   MONGO_DATABASE: livraison_express
 
+x-broker-env: &broker-env
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:?}:${RABBITMQ_PASSWORD:?}@rabbitmq:5672/%2F
+  RABBITMQ_QUEUE: orders.incoming
+
 services:
   mongodb:
     image: mongo:8
@@ -46,6 +52,22 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    networks: [backend]
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4.4-management
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    # AUCUN « ports: » : console et AMQP joignables depuis le réseau interne seulement.
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
     networks: [backend]
     restart: unless-stopped
 
@@ -83,7 +105,7 @@ services:
   api:
     <<: *app
     environment:
-      <<: *app-env
+      <<: [*app-env, *broker-env]
       EXPOSE_API_DOCS: "false"
     volumes:
       - artifacts:/app/artifacts:ro
@@ -91,6 +113,38 @@ services:
     expose: ["8000"]
     depends_on:
       mongodb: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    networks: [backend]
+    restart: unless-stopped
+
+  erp-feed:
+    <<: *app
+    command: ["express-erp-feed", "--watch"]
+    healthcheck: { disable: true }         # pas de serveur HTTP dans ce conteneur
+    environment:
+      <<: [*app-env, *broker-env]
+      ERP_FEED_INTERVAL_SECONDS: ${ERP_FEED_INTERVAL_SECONDS:-5}
+    depends_on:
+      mongodb: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    networks: [backend]
+    restart: unless-stopped
+
+  # Pas de MONGO_URI ici : le tableau n'a besoin que du modèle et du courtier.
+  logistics:
+    <<: *app
+    command: ["uvicorn", "eligibilite_livraison.logistics_ui.app:create_app", "--factory",
+              "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]
+    environment:
+      <<: *broker-env
+      APP_ENV: prod
+      MODEL_VERSION: ${MODEL_VERSION:?}
+    volumes:
+      - artifacts:/app/artifacts:ro
+    ports:
+      - "127.0.0.1:${LOGISTICS_PORT:-8090}:8000"   # hôte uniquement (accès via VPN / bastion)
+    depends_on:
+      rabbitmq: { condition: service_healthy }
     networks: [backend]
     restart: unless-stopped
 
@@ -110,6 +164,7 @@ services:
 
 volumes:
   mongo_data:
+  rabbitmq_data:
   artifacts:
 
 networks:
