@@ -8,6 +8,38 @@ l'application est indépendante de celle du modèle (`MODEL_VERSION`, ADR-0002).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-20
+
+### Added
+
+- **Séances 5 et 6 — flux temps réel et poste du logisticien** (ADR-0010)
+  - RabbitMQ en Publisher / Consumer (module Pika) : file quorum durable `orders.incoming`,
+    messages persistants, publication confirmée, file de messages morts
+    `orders.incoming.dead`.
+  - `express-erp-feed [--watch]` (service `erp-feed`) : détection des nouvelles commandes de
+    l'ERP par micro-batching sur la base analytique, publiées une à une ; reprise exacte après
+    une panne.
+  - Tableau de préparation des livraisons du jour (service `logistics`, port 8090) :
+    classement express / standard par le modèle, ruptures de stock, bouton « Préparée »,
+    mise à jour en direct par Server-Sent Events.
+  - Événement `order.received` versionné, ports `OrderEventPublisher`, `OrderEventConsumer`
+    et `NewOrderSource`.
+  - Fichiers compose de test et de prod : services `rabbitmq`, `erp-feed`, `logistics`.
+  - CI : tests du flux sur un vrai RabbitMQ (`RABBITMQ_TEST_URL`).
+
+### Changed
+
+- `POST /v1/orders` met la commande en file d'attente après l'avoir persistée, comme le
+  prévoit le contrat. Si le courtier est indisponible, la commande reste acceptée et
+  l'incident est journalisé.
+- Nouvelle dépendance d'exécution : `pika`.
+
+### Security
+
+- `RABBITMQ_URL` n'apparaît jamais dans la représentation des réglages ; RabbitMQ sans port
+  publié en prod ; le tableau du logisticien n'a aucun accès à MongoDB et n'est publié que sur
+  `127.0.0.1`.
+
 ## [1.1.2] - 2026-10-29
 
 ### Fixed
@@ -116,7 +148,8 @@ Première version publiée : l'application est prête à être livrée sous form
 - Aucun secret ni fichier `.env` dans l'image Docker ; conteneur en lecture seule sans
   capacités Linux.
 
-[Unreleased]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.0.3...v1.1.0
