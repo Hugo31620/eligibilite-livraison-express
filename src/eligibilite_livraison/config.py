@@ -29,6 +29,11 @@ class Settings:
     mongo_database: str = "livraison_express"
     mongo_source_collection: str = "orders"
     mongo_orders_collection: str = "api_orders"
+    # Flux temps réel (ADR-0010). Sans RABBITMQ_URL, le flux est désactivé (dev, tests).
+    rabbitmq_url: str | None = field(default=None, repr=False)
+    rabbitmq_queue: str = "orders.incoming"
+    erp_feed_interval_seconds: int = 5
+    logistics_days_kept: int = 14
 
     def __post_init__(self) -> None:
         ensure_valid_model_version(self.model_version)
@@ -39,12 +44,17 @@ class Settings:
             self.training_min_rows,
             self.retrain_min_new_orders,
             self.retrain_interval_minutes,
+            self.erp_feed_interval_seconds,
+            self.logistics_days_kept,
         )
         if min(counts) < 1:
             raise ConfigurationError(
-                "SYNTHETIC_ROWS, TRAINING_MIN_ROWS, RETRAIN_MIN_NEW_ORDERS et "
-                "RETRAIN_INTERVAL_MINUTES doivent être strictement positifs."
+                "SYNTHETIC_ROWS, TRAINING_MIN_ROWS, RETRAIN_MIN_NEW_ORDERS, "
+                "RETRAIN_INTERVAL_MINUTES, ERP_FEED_INTERVAL_SECONDS et LOGISTICS_DAYS_KEPT "
+                "doivent être strictement positifs."
             )
+        if not self.rabbitmq_queue.strip():
+            raise ConfigurationError("RABBITMQ_QUEUE ne peut pas être vide.")
         if self.mongo_source_collection == self.mongo_orders_collection:
             raise ConfigurationError(
                 "MONGO_ORDERS_COLLECTION doit différer de MONGO_SOURCE_COLLECTION : "
@@ -85,7 +95,20 @@ class Settings:
             mongo_orders_collection=environ.get(
                 "MONGO_ORDERS_COLLECTION", defaults.mongo_orders_collection
             ),
+            rabbitmq_url=environ.get("RABBITMQ_URL") or None,
+            rabbitmq_queue=environ.get("RABBITMQ_QUEUE", defaults.rabbitmq_queue),
+            erp_feed_interval_seconds=_parse_int(
+                environ, "ERP_FEED_INTERVAL_SECONDS", defaults.erp_feed_interval_seconds
+            ),
+            logistics_days_kept=_parse_int(
+                environ, "LOGISTICS_DAYS_KEPT", defaults.logistics_days_kept
+            ),
         )
+
+    def require_rabbitmq_url(self) -> str:
+        if not self.rabbitmq_url:
+            raise ConfigurationError("RABBITMQ_URL est obligatoire pour le flux temps réel.")
+        return self.rabbitmq_url
 
 
 def _parse_int(environ: Mapping[str, str], name: str, default: int) -> int:

@@ -87,3 +87,37 @@ def test_the_application_can_never_write_into_the_erp_collection():
 def test_invalid_row_counts_are_rejected(name, value):
     with pytest.raises(ConfigurationError):
         Settings.from_env({name: value})
+
+
+def test_streaming_is_disabled_without_a_broker_url():
+    settings = Settings.from_env({"RABBITMQ_URL": ""})
+    assert settings.rabbitmq_url is None
+    assert settings.rabbitmq_queue == "orders.incoming"
+    with pytest.raises(ConfigurationError, match="RABBITMQ_URL"):
+        settings.require_rabbitmq_url()
+
+
+def test_streaming_settings_come_from_the_environment():
+    settings = Settings.from_env(
+        {
+            "RABBITMQ_URL": "amqp://user:Secret-Courtier@rabbitmq:5672/%2F",
+            "RABBITMQ_QUEUE": "orders.test",
+            "ERP_FEED_INTERVAL_SECONDS": "2",
+            "LOGISTICS_DAYS_KEPT": "3",
+        }
+    )
+    assert settings.require_rabbitmq_url().startswith("amqp://")
+    assert settings.rabbitmq_queue == "orders.test"
+    assert (settings.erp_feed_interval_seconds, settings.logistics_days_kept) == (2, 3)
+    assert "Secret-Courtier" not in repr(settings)
+
+
+@pytest.mark.parametrize("name", ["ERP_FEED_INTERVAL_SECONDS", "LOGISTICS_DAYS_KEPT"])
+def test_invalid_streaming_counts_are_rejected(name):
+    with pytest.raises(ConfigurationError):
+        Settings.from_env({name: "0"})
+
+
+def test_empty_queue_name_is_rejected():
+    with pytest.raises(ConfigurationError, match="RABBITMQ_QUEUE"):
+        Settings.from_env({"RABBITMQ_QUEUE": " "})

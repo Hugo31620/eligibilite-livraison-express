@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quai de préparation — livraisons du jour</title>
+<style>
+  :root {
+    --bg: #12151a; --panel: #1a1f26; --panel-2: #212833; --line: #2c3542;
+    --text: #e8ecf1; --muted: #8b97a8; --express: #f5a524; --express-ink: #2a1a00;
+    --standard: #7aa2c7; --ok: #3ecf8e; --alert: #ff5c5c;
+    --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 24px; padding: 18px 28px;
+           border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  .brand { font-weight: 700; letter-spacing: .02em; text-transform: uppercase; font-size: 13px; color: var(--muted); }
+  .brand b { display: block; font-size: 22px; color: var(--text); text-transform: none; letter-spacing: 0; }
+  .live { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--alert); }
+  .live.on .dot { background: var(--ok); box-shadow: 0 0 0 0 rgba(62,207,142,.6); animation: pulse 2s infinite; }
+  @keyframes pulse { 70% { box-shadow: 0 0 0 10px rgba(62,207,142,0); } 100% { box-shadow: 0 0 0 0 rgba(62,207,142,0); } }
+  main { padding: 20px 28px 40px; max-width: 1500px; margin: 0 auto; }
+  .days { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+  #days { display: flex; gap: 8px; flex-wrap: wrap; }
+  .days button { background: var(--panel-2); color: var(--muted); border: 1px solid var(--line);
+                 border-radius: 6px; padding: 6px 12px; font: 600 13px var(--mono); cursor: pointer; }
+  .days button.active { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .follow { margin-left: auto; color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 22px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .kpi span { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
+  .kpi strong { display: block; font: 700 30px/1.2 var(--mono); margin-top: 4px; }
+  .kpi.express strong { color: var(--express); }
+  .kpi.alert strong { color: var(--alert); }
+  .bar { height: 6px; background: var(--panel-2); border-radius: 3px; margin-top: 8px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--ok); transition: width .4s; }
+  .lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+  .lane h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: .08em;
+             display: flex; justify-content: space-between; padding: 8px 12px; border-radius: 8px; }
+  .lane.express h2 { background: var(--express); color: var(--express-ink); }
+  .lane.standard h2 { background: var(--panel-2); color: var(--standard); }
+  .cards { display: flex; flex-direction: column; gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--standard);
+          border-radius: 8px; padding: 12px 14px; display: grid; grid-template-columns: 1fr auto; gap: 6px 14px; }
+  .lane.express .card { border-left-color: var(--express); }
+  .card.prepared { opacity: .45; }
+  .card.fresh { animation: fresh 1.6s ease-out; }
+  @keyframes fresh { from { background: #2e3a28; } to { background: var(--panel); } }
+  .id { font: 700 15px var(--mono); }
+  .badge { font: 600 11px var(--mono); padding: 2px 6px; border-radius: 4px; background: var(--panel-2);
+           color: var(--muted); margin-left: 8px; vertical-align: 2px; }
+  .badge.stock { background: var(--alert); color: #fff; }
+  .facts { grid-column: 1; display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--muted); font-size: 13px; }
+  .facts b { color: var(--text); font-weight: 600; }
+  .proba { grid-column: 1; display: flex; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--muted); }
+  .proba .bar { flex: 1; max-width: 220px; margin: 0; }
+  .lane.express .proba .bar i { background: var(--express); }
+  .lane.standard .proba .bar i { background: var(--standard); }
+  .card button { grid-column: 2; grid-row: 1 / span 3; align-self: center; border: 0; border-radius: 6px;
+                 padding: 10px 14px; font-weight: 700; cursor: pointer; background: var(--ok); color: #06231a; }
+  .card.prepared button { background: var(--panel-2); color: var(--muted); }
+  .empty { color: var(--muted); border: 1px dashed var(--line); border-radius: 8px; padding: 22px; text-align: center; }
+  footer { color: var(--muted); font-size: 12px; text-align: center; padding: 10px; }
+  @media (max-width: 900px) { .lanes, .kpis { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">Quai de préparation<b id="title">Livraisons du jour</b></div>
+  <div class="live" id="live"><span class="dot"></span><span id="live-text">Connexion…</span></div>
+</header>
+<main>
+  <div class="days">
+    <div id="days"></div>
+    <label class="follow"><input type="checkbox" id="follow" checked> Suivre la journée en cours</label>
+  </div>
+  <section class="kpis">
+    <div class="kpi"><span>Commandes</span><strong id="k-total">0</strong></div>
+    <div class="kpi express"><span>Express à préparer</span><strong id="k-express">0</strong></div>
+    <div class="kpi"><span>Préparées</span><strong id="k-prepared">0 / 0</strong><div class="bar"><i id="k-progress"></i></div></div>
+    <div class="kpi alert"><span>Ruptures de stock</span><strong id="k-stock">0</strong></div>
+  </section>
+  <section class="lanes">
+    <div class="lane express"><h2>Express — départ aujourd'hui <span id="c-express">0</span></h2><div class="cards" id="express"></div></div>
+    <div class="lane standard"><h2>Livraison standard <span id="c-standard">0</span></h2><div class="cards" id="standard"></div></div>
+  </section>
+</main>
+<footer id="footer">Flux temps réel RabbitMQ · classement par le modèle d'éligibilité express</footer>
+<script>
+"use strict";
+const ZONES = { centre: "Centre", proche_banlieue: "Proche banlieue", banlieue: "Banlieue", rurale: "Rurale" };
+const state = { day: null, follow: true, seen: new Set(), firstLoad: true };
+const $ = (id) => document.getElementById(id);
+const dayLabel = (iso) => new Date(iso + "T00:00:00").toLocaleDateString("fr-FR",
+  { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === "class") node.className = value; else node.setAttribute(key, value);
+  }
+  for (const child of children) node.append(child);   // texte inséré tel quel : pas d'injection HTML
+  return node;
+}
+
+function fact(label, value) { return el("span", {}, label + " ", el("b", {}, value)); }
+
+function card(task) {
+  const o = task.order;
+  const title = el("div", {}, el("span", { class: "id" }, task.order_id),
+                   el("span", { class: "badge" }, task.source.toUpperCase()));
+  if (o.stock_available === 0) title.append(el("span", { class: "badge stock" }, "RUPTURE DE STOCK"));
+  const meter = el("div", { class: "bar" }, el("i"));
+  meter.firstChild.style.width = Math.round(task.probability * 100) + "%";
+  const button = el("button", {}, task.prepared ? "Annuler" : "Préparée ✓");
+  button.addEventListener("click", () => setPrepared(task.order_id, !task.prepared, button));
+  const node = el("article", { class: "card" + (task.prepared ? " prepared" : "") },
+    title,
+    el("div", { class: "facts" },
+      fact("Zone", ZONES[o.delivery_zone] || o.delivery_zone), fact("Distance", o.distance_km + " km"),
+      fact("Poids", o.weight_kg + " kg"), fact("Préparation", Math.round(o.preparation_time_min) + " min"),
+      fact("Commande à", o.hour + " h")),
+    el("div", { class: "proba" }, "Express", meter, Math.round(task.probability * 100) + " %"),
+    button);
+  if (!state.firstLoad && !state.seen.has(task.order_id)) node.classList.add("fresh");
+  state.seen.add(task.order_id);
+  return node;
+}
+
+function renderLane(id, tasks) {
+  const container = $(id);
+  container.replaceChildren(...(tasks.length ? tasks.map(card) : [el("div", { class: "empty" }, "Aucune commande")]));
+  $("c-" + id).textContent = tasks.length;
+}
+
+function render(board) {
+  state.day = board.day;
+  $("days").replaceChildren(...board.days.map((day) => {
+    const button = el("button", { class: day === board.day ? "active" : "" }, day);
+    button.addEventListener("click", () => { state.follow = false; $("follow").checked = false; load(day); });
+    return button;
+  }));
+  $("title").textContent = board.day ? "Livraisons du " + dayLabel(board.day) : "En attente de commandes…";
+  const s = board.summary;
+  $("k-total").textContent = s.total;
+  $("k-express").textContent = s.express_to_prepare;
+  $("k-prepared").textContent = s.prepared + " / " + s.total;
+  $("k-progress").style.width = (s.total ? Math.round(100 * s.prepared / s.total) : 0) + "%";
+  $("k-stock").textContent = s.out_of_stock;
+  renderLane("express", board.tasks.filter((t) => t.lane === "express"));
+  renderLane("standard", board.tasks.filter((t) => t.lane === "standard"));
+  const model = board.tasks.length ? " · modèle " + board.tasks[0].model_version : "";
+  $("footer").textContent = "Flux temps réel RabbitMQ · version du tableau " + board.version + model;
+  state.firstLoad = false;
+}
+
+async function load(day = state.follow ? null : state.day) {
+  const response = await fetch("api/board" + (day ? "?day=" + day : ""));
+  if (response.ok) render(await response.json());
+}
+
+async function setPrepared(orderId, prepared, button) {
+  button.disabled = true;
+  const response = await fetch("api/tasks/" + encodeURIComponent(orderId) + "/prepared", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prepared }),
+  });
+  if (!response.ok) { button.disabled = false; alert("Mise à jour impossible (" + response.status + ")"); }
+  // Le tableau est rafraîchi par le flux SSE, comme pour les autres postes ouverts.
+}
+
+function connect() {
+  const source = new EventSource("api/stream");
+  source.addEventListener("open", () => { $("live").classList.add("on"); $("live-text").textContent = "En direct"; });
+  source.addEventListener("board", () => load());
+  source.addEventListener("error", () => { $("live").classList.remove("on"); $("live-text").textContent = "Reconnexion…"; });
+}
+
+$("follow").addEventListener("change", (event) => { state.follow = event.target.checked; load(); });
+load();
+connect();
+</script>
+</body>
+</html>
