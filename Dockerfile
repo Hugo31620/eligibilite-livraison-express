@@ -48,6 +48,8 @@ LABEL org.opencontainers.image.title="eligibilite-livraison-express" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${VCS_REF}"
 
+# Journaux JSON sur la sortie standard (ADR-0013) ; /app/logs reçoit la copie fichier
+# facultative (LOG_FILE), collectée par Logstash dans la stack de monitoring.
 # Aucun secret ici : clés d'API, chaînes de connexion… sont fournies à l'exécution
 # (docker run -e / secrets montés). Jamais de .env dans l'image (exclu par .dockerignore).
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -56,7 +58,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ARTIFACTS_DIR=/app/artifacts \
     ORDERS_DB_PATH=/app/data/orders.db \
     API_KEYS_FILE=/run/secrets/api_keys.json \
-    EXPOSE_API_DOCS=false
+    EXPOSE_API_DOCS=false \
+    LOG_FORMAT=json
 
 # L'image de prod n'existe que si les tests de l'étape « test » sont passés.
 COPY --from=test /tests-passed /tmp/tests-passed
@@ -69,8 +72,8 @@ RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
     && find /usr/local -depth -name '__pycache__' -type d -exec rm -rf {} + \
     && rm -f /tmp/tests-passed \
     && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin app \
-    && mkdir -p /app/artifacts /app/data \
-    && chown app:app /app/artifacts /app/data
+    && mkdir -p /app/artifacts /app/data /app/logs \
+    && chown app:app /app/artifacts /app/data /app/logs
 
 WORKDIR /app
 # Rootless : un attaquant qui prendrait la main sur le processus n'aurait aucun droit root.
@@ -82,5 +85,5 @@ HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
 
 CMD ["uvicorn", "eligibilite_livraison.api.app:create_app", "--factory", \
-     "--host", "0.0.0.0", "--port", "8000", "--no-server-header", \
+     "--host", "0.0.0.0", "--port", "8000", "--no-server-header", "--no-access-log", \
      "--proxy-headers", "--forwarded-allow-ips", "*"]

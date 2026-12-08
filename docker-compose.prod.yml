@@ -134,7 +134,8 @@ services:
   logistics:
     <<: *app
     command: ["uvicorn", "eligibilite_livraison.logistics_ui.app:create_app", "--factory",
-              "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]
+              "--host", "0.0.0.0", "--port", "8000", "--no-server-header",
+              "--no-access-log"]
     environment:
       <<: *broker-env
       APP_ENV: prod
