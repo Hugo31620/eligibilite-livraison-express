@@ -16,7 +16,18 @@ from collections.abc import Sequence
 from eligibilite_livraison.config import Settings
 from eligibilite_livraison.domain.errors import DomainError
 from eligibilite_livraison.infrastructure.factory import build_infrastructure
+from eligibilite_livraison.ml.evaluation import EvaluationReport
 from eligibilite_livraison.ml.retraining import RetrainingService
+from eligibilite_livraison.observability import setup_observability
+from eligibilite_livraison.observability.metrics import (
+    EVALUATED_ORDERS,
+    MODEL_EVALUATION,
+    RETRAINING_RUNS,
+    register_app_info,
+    serve_metrics,
+)
+
+SERVICE_NAME = "express-retrainer"
 
 logger = logging.getLogger("express-retrain")
 
@@ -37,8 +48,11 @@ def run_once(service: RetrainingService) -> bool:
     try:
         outcome = service.run()
     except DomainError as error:
+        RETRAINING_RUNS.labels(outcome="error").inc()
         logger.error("Réentraînement impossible : %s", error)
         return False
+    RETRAINING_RUNS.labels(outcome="trained" if outcome.trained else "skipped").inc()
+    _export_evaluation(outcome.evaluation)
     if outcome.trained and outcome.new_model is not None:
         logger.info(
             "Nouveau modèle %s : %s", outcome.new_model.model_version, outcome.new_model.metrics
@@ -46,11 +60,20 @@ def run_once(service: RetrainingService) -> bool:
     return True
 
 
+def _export_evaluation(report: EvaluationReport | None) -> None:
+    """Performance réelle → Prometheus : alerte si elle chute (ADR-0014)."""
+    if report is None:
+        return
+    for name, value in report.metrics.items():
+        MODEL_EVALUATION.labels(model_version=report.model_version, metric=name).set(value)
+    EVALUATED_ORDERS.labels(model_version=report.model_version).set(report.evaluated_orders)
+
+
 def main(argv: Sequence[str] | None = None, *, stop: threading.Event | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = _parse_args(argv)
     try:
         settings = Settings.from_env()
+        setup_observability(settings, SERVICE_NAME)
         infrastructure = build_infrastructure(settings)
     except DomainError as error:
         print(f"Erreur : {error}", file=sys.stderr)
@@ -64,6 +87,8 @@ def main(argv: Sequence[str] | None = None, *, stop: threading.Event | None = No
     if not args.watch:
         return 0 if run_once(service) else 1
 
+    register_app_info(settings.env)
+    serve_metrics(settings.metrics_port)
     stop = stop or threading.Event()
     if threading.current_thread() is threading.main_thread():
         # PID 1 d'un conteneur : sans gestionnaire, « docker stop » attendrait 10 s puis tuerait.

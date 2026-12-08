@@ -95,3 +95,19 @@ def test_watch_mode_survives_a_failed_check_and_stops_cleanly(tmp_path, monkeypa
 
     assert retrain_cli.main(["--watch"], stop=stop) == 0
     assert len(calls) == 2
+
+
+def test_previous_model_is_evaluated_on_the_new_orders(erp, tmp_path, caplog):
+    repository = FileModelRepository(tmp_path)
+    _service(erp, repository).run()
+    erp.documents.extend(erp_orders(120, first=10_000))
+
+    with caplog.at_level("INFO"):
+        outcome = _service(erp, repository, min_new_orders=500).run()
+
+    assert outcome.trained is False
+    assert outcome.evaluation is not None
+    assert outcome.evaluation.model_version == "1.0.0"
+    assert outcome.evaluation.evaluated_orders == 120
+    [event] = [r for r in caplog.records if getattr(r, "event_type", None) == "ml.model_evaluation"]
+    assert event.evaluated_orders == 120

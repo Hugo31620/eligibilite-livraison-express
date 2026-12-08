@@ -18,7 +18,15 @@ from eligibilite_livraison.infrastructure.factory import (
     build_event_publisher,
     build_new_order_source,
 )
+from eligibilite_livraison.observability import setup_observability
+from eligibilite_livraison.observability.metrics import (
+    ERP_FEED_POLLS,
+    register_app_info,
+    serve_metrics,
+)
 from eligibilite_livraison.services.erp_feed import ErpOrderFeed
+
+SERVICE_NAME = "express-erp-feed"
 
 logger = logging.getLogger("express-erp-feed")
 
@@ -37,16 +45,18 @@ def run_once(feed: ErpOrderFeed) -> bool:
     try:
         feed.poll()
     except DomainError as error:
+        ERP_FEED_POLLS.labels(outcome="error").inc()
         logger.error("Passage du flux ERP en échec, reprise au prochain tour : %s", error)
         return False
+    ERP_FEED_POLLS.labels(outcome="ok").inc()
     return True
 
 
 def main(argv: Sequence[str] | None = None, *, stop: threading.Event | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = _parse_args(argv)
     try:
         settings = Settings.from_env()
+        setup_observability(settings, SERVICE_NAME)
         settings.require_rabbitmq_url()
         feed = ErpOrderFeed(build_new_order_source(settings), build_event_publisher(settings))
     except DomainError as error:
@@ -56,6 +66,8 @@ def main(argv: Sequence[str] | None = None, *, stop: threading.Event | None = No
     if not args.watch:
         return 0 if run_once(feed) else 1
 
+    register_app_info(settings.env)
+    serve_metrics(settings.metrics_port)
     stop = stop or threading.Event()
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, lambda *_: stop.set())

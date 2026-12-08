@@ -181,3 +181,80 @@ def test_consumer_retries_until_stopped_when_the_broker_is_down():
 
     RabbitMqOrderEventConsumer(connect, QUEUE, reconnect_delay_seconds=0).run(print, stop)
     assert len(attempts) == 3
+
+
+# ─────────────────────── traces et métriques (ADR-0011, ADR-0012) ───────────────────────
+TRACEPARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+
+def _counter(name, **labels):
+    from prometheus_client import REGISTRY
+
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+def test_publication_carries_the_trace_context(valid_order):
+    from opentelemetry import trace
+
+    from eligibilite_livraison.observability.tracing import extract_context
+
+    channel = FakeChannel()
+    publisher = RabbitMqOrderEventPublisher(lambda: FakeConnection(channel), QUEUE)
+    parent = extract_context({"traceparent": TRACEPARENT})
+    with trace.get_tracer("test").start_as_current_span("POST /v1/orders", context=parent):
+        publisher.publish(order_event(valid_order))
+
+    [message] = channel.published
+    traceparent = message["properties"].headers["traceparent"]
+    assert traceparent.split("-")[1] == "0af7651916cd43dd8448eb211c80319c"
+
+
+def test_publications_are_counted(valid_order):
+    before_ok, before_error = (
+        _counter("express_events_published_total", outcome="ok"),
+        _counter("express_events_published_total", outcome="error"),
+    )
+    RabbitMqOrderEventPublisher(lambda: FakeConnection(FakeChannel()), QUEUE).publish(
+        order_event(valid_order)
+    )
+
+    def refused():
+        raise AMQPConnectionError("refusée")
+
+    with pytest.raises(EventPublicationError):
+        RabbitMqOrderEventPublisher(refused, QUEUE).publish(order_event(valid_order))
+    assert _counter("express_events_published_total", outcome="ok") == before_ok + 1
+    assert _counter("express_events_published_total", outcome="error") == before_error + 1
+
+
+def test_processing_continues_the_publisher_trace(consumer, valid_order):
+    from eligibilite_livraison.observability.tracing import current_trace_ids
+
+    seen = []
+    consumer.handle_delivery(
+        FakeChannel(),
+        7,
+        order_event(valid_order).model_dump_json().encode(),
+        lambda _event: seen.append(current_trace_ids()),
+        threading.Event(),
+        headers={"traceparent": TRACEPARENT},
+    )
+    assert seen[0][0] == "0af7651916cd43dd8448eb211c80319c"
+
+
+def test_message_outcomes_and_delivery_delay_are_measured(consumer, valid_order):
+    before = {
+        outcome: _counter("express_events_consumed_total", outcome=outcome)
+        for outcome in ("ack", "dead_letter")
+    }
+    delays_before = _counter("express_event_delivery_delay_seconds_count")
+
+    _deliver(consumer, order_event(valid_order).model_dump_json().encode(), lambda _e: None)
+    _deliver(consumer, b"pas du json", lambda _e: None)
+
+    assert _counter("express_events_consumed_total", outcome="ack") == before["ack"] + 1
+    assert (
+        _counter("express_events_consumed_total", outcome="dead_letter")
+        == before["dead_letter"] + 1
+    )
+    assert _counter("express_event_delivery_delay_seconds_count") == delays_before + 1

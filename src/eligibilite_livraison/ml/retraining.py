@@ -17,6 +17,7 @@ from eligibilite_livraison.abstractions.dataset_source import DatasetSource
 from eligibilite_livraison.abstractions.model_repository import ModelRepository
 from eligibilite_livraison.data.quality import clean_orders_data
 from eligibilite_livraison.domain.model_artifact import ModelMetadata, next_minor_version
+from eligibilite_livraison.ml.evaluation import EvaluationReport, evaluate_on_recent_orders
 from eligibilite_livraison.ml.training import TrainingService
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,8 @@ class RetrainingOutcome:
     usable_orders: int
     previous_version: str | None
     new_model: ModelMetadata | None = None
+    # Performance réelle du modèle précédent sur les commandes récentes (ADR-0014).
+    evaluation: EvaluationReport | None = None
 
 
 class _Snapshot(DatasetSource):
@@ -59,26 +62,38 @@ class RetrainingService:
 
     def run(self) -> RetrainingOutcome:
         data = self._dataset_source.load()
-        usable = len(clean_orders_data(data))
+        cleaned = clean_orders_data(data)
+        usable = len(cleaned)
         versions = self._repository.list_versions()
 
         if not versions:
             return self._train(data, FIRST_MODEL_VERSION, usable, None, "aucun modèle publié")
 
         latest = versions[-1]
-        previous = self._repository.load(latest).metadata
+        previous_artifact = self._repository.load(latest)
+        previous = previous_artifact.metadata
         trained_on = previous.training_rows + previous.test_rows
         new_orders = usable - trained_on
+        evaluation = evaluate_on_recent_orders(previous_artifact, cleaned, new_orders)
+        _log_evaluation(evaluation)
         if new_orders < self._min_new_orders:
             reason = (
                 f"{new_orders} nouvelle(s) commande(s) depuis le modèle {latest} "
                 f"(seuil : {self._min_new_orders})"
             )
             logger.info("Pas de réentraînement : %s", reason)
-            return RetrainingOutcome(False, reason, usable, latest)
+            return RetrainingOutcome(False, reason, usable, latest, evaluation=evaluation)
 
         reason = f"{new_orders} nouvelles commandes depuis le modèle {latest}"
-        return self._train(data, next_minor_version(latest), usable, latest, reason)
+        outcome = self._train(data, next_minor_version(latest), usable, latest, reason)
+        return RetrainingOutcome(
+            outcome.trained,
+            outcome.reason,
+            outcome.usable_orders,
+            outcome.previous_version,
+            outcome.new_model,
+            evaluation,
+        )
 
     def _train(
         self,
@@ -97,3 +112,27 @@ class RetrainingService:
             version,
         )
         return RetrainingOutcome(True, reason, usable, previous_version, metadata)
+
+
+def _log_evaluation(report: EvaluationReport | None) -> None:
+    """Événement structuré ``ml.model_evaluation`` : suivi dans Kibana (ADR-0013, ADR-0014)."""
+    if report is None:
+        return
+    logger.log(
+        logging.WARNING if report.degraded else logging.INFO,
+        "Modèle %s sur %d commandes récentes : ROC AUC %.3f (entraînement %.3f)%s",
+        report.model_version,
+        report.evaluated_orders,
+        report.metrics["roc_auc"],
+        report.training_metrics["roc_auc"],
+        " — DÉGRADÉ, réentraînement à valider" if report.degraded else "",
+        extra={
+            "event_type": "ml.model_evaluation",
+            "model_version": report.model_version,
+            "evaluated_orders": report.evaluated_orders,
+            "metrics": report.metrics,
+            "training_metrics": report.training_metrics,
+            "roc_auc_drop": report.roc_auc_drop,
+            "degraded": report.degraded,
+        },
+    )

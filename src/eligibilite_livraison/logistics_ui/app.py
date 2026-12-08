@@ -16,7 +16,7 @@ import logging
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from importlib import resources
 
@@ -30,6 +30,10 @@ from eligibilite_livraison.config import Settings
 from eligibilite_livraison.domain.delivery import DeliveryTask
 from eligibilite_livraison.domain.errors import OrderNotFoundError
 from eligibilite_livraison.infrastructure.factory import build_event_consumer, build_model_reader
+from eligibilite_livraison.observability import setup_observability
+from eligibilite_livraison.observability.metrics import metrics_endpoint, register_app_info
+from eligibilite_livraison.observability.middleware import ObservabilityMiddleware
+from eligibilite_livraison.observability.prediction_monitor import PrometheusPredictionObserver
 from eligibilite_livraison.services.logistics import (
     BoardSnapshot,
     DeliveryBoard,
@@ -39,7 +43,7 @@ from eligibilite_livraison.services.predictor import PredictorProvider
 
 logger = logging.getLogger(__name__)
 
-_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+SERVICE_NAME = "express-logistics"
 # Le navigateur reçoit un commentaire SSE au moins toutes les 15 s : les proxys ne coupent pas.
 _KEEP_ALIVE_SECONDS = 15.0
 _MODEL_POLL_SECONDS = 5.0
@@ -50,6 +54,7 @@ class LogisticsContainer:
     predictors: PredictorProvider
     board: DeliveryBoard
     consumer: OrderEventConsumer
+    settings: Settings = field(default_factory=Settings)
 
 
 def build_logistics_container(settings: Settings | None = None) -> LogisticsContainer:
@@ -57,10 +62,14 @@ def build_logistics_container(settings: Settings | None = None) -> LogisticsCont
     settings = settings or Settings.from_env()
     return LogisticsContainer(
         predictors=PredictorProvider(
-            build_model_reader(settings), settings.model_version, settings.prediction_threshold
+            build_model_reader(settings),
+            settings.model_version,
+            settings.prediction_threshold,
+            PrometheusPredictionObserver(settings.drift_window_size),
         ),
         board=DeliveryBoard(days_kept=settings.logistics_days_kept),
         consumer=build_event_consumer(settings),
+        settings=settings,
     )
 
 
@@ -79,8 +88,9 @@ def _consume(container: LogisticsContainer, stop: threading.Event) -> None:
 
 def create_app(container: LogisticsContainer | None = None) -> FastAPI:
     """Crée l'interface. Les tests injectent leur propre ``container``."""
-    logging.basicConfig(level=logging.INFO, format=_LOG_FORMAT)
     container = container or build_logistics_container()
+    setup_observability(container.settings, SERVICE_NAME)
+    register_app_info(container.settings.env)
     board = container.board
     stop = threading.Event()
     worker = threading.Thread(target=_consume, args=(container, stop), name="consumer", daemon=True)
@@ -146,4 +156,6 @@ def create_app(container: LogisticsContainer | None = None) -> FastAPI:
         headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
         return StreamingResponse(events(), media_type="text/event-stream", headers=headers)
 
+    app.add_route("/metrics", metrics_endpoint, include_in_schema=False)
+    app.add_middleware(ObservabilityMiddleware)
     return app
