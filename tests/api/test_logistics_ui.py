@@ -95,3 +95,11 @@ def test_not_ready_without_model(tmp_path):
         response = test_client.get("/health/ready")
     assert response.status_code == 503
     assert response.json()["checks"]["model"] is False
+
+
+def test_logistics_exposes_metrics_and_trace_ids(client):
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert "express_app_info" in response.text
+    assert "http_requests_total" in response.text
+    assert len(client.get("/api/board").headers["X-Trace-Id"]) == 32

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eligibilite-livraison-express"
-version = "1.2.0"
+version = "1.3.0"
 description = "API de prédiction d'éligibilité à la livraison express (TP Industrialisation de l'IA - M2 YNOV)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,6 +18,11 @@ dependencies = [
     "joblib>=1.3",
     "pymongo>=4.10",   # source ERP et commandes collectées en test / prod (ADR-0008)
     "pika>=1.3",       # flux temps réel RabbitMQ (ADR-0010)
+    # Observabilité (ADR-0011 à ADR-0014)
+    "prometheus-client>=0.20",                       # métriques, GET /metrics
+    "opentelemetry-api>=1.25",                       # traces : API utilisée par le code
+    "opentelemetry-sdk>=1.25",                       # traces : identifiants + export
+    "opentelemetry-exporter-otlp-proto-http>=1.25",  # traces : envoi OTLP vers Jaeger
 ]
 
 [project.optional-dependencies]

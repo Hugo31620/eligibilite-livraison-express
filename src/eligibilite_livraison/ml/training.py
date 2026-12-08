@@ -21,6 +21,7 @@ from eligibilite_livraison.domain.model_artifact import (
     ModelMetadata,
     ensure_valid_model_version,
 )
+from eligibilite_livraison.ml.drift import build_reference_profile
 from eligibilite_livraison.ml.metrics import compute_metrics
 from eligibilite_livraison.ml.pipeline import build_model_pipeline
 
@@ -65,6 +66,7 @@ class TrainingService:
             metrics=metrics,
             training_rows=len(x_train),
             test_rows=len(x_test),
+            reference_profile=build_reference_profile(x_train),
         )
         saved = self._model_writer.save(ModelArtifact(pipeline=pipeline, metadata=metadata))
         logger.info("Modèle %s enregistré (metrics=%s)", model_version, metrics)

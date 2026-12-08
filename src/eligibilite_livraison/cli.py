@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import logging
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -11,6 +10,7 @@ from eligibilite_livraison.config import Settings
 from eligibilite_livraison.domain.errors import DomainError
 from eligibilite_livraison.infrastructure.factory import build_infrastructure
 from eligibilite_livraison.ml.training import TrainingService
+from eligibilite_livraison.observability.logs import configure_logging
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -30,10 +30,10 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     args = _parse_args(argv)
     try:
         settings = Settings.from_env()
+        configure_logging(settings, "express-train")
         if args.rows is not None:
             settings = replace(settings, synthetic_rows=args.rows)
         # Dev : jeu synthétique ; test / prod : commandes de l'ERP (ADR-0008).

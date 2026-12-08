@@ -27,7 +27,7 @@ x-app: &app
   build:
     context: .
     target: prod
-  image: ghcr.io/hugo31620/eligibilite-livraison-express:${APP_VERSION:-1.2.0}
+  image: ghcr.io/hugo31620/eligibilite-livraison-express:${APP_VERSION:-1.3.0}
   read_only: true
   tmpfs: [/tmp]
   cap_drop: [ALL]
@@ -176,7 +176,8 @@ services:
   logistics:
     <<: *app
     command: ["uvicorn", "eligibilite_livraison.logistics_ui.app:create_app", "--factory",
-              "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]
+              "--host", "0.0.0.0", "--port", "8000", "--no-server-header",
+              "--no-access-log"]
     environment:
       <<: *broker-env
       APP_ENV: test

@@ -48,6 +48,9 @@ class ModelMetadata:
     training_rows: int
     test_rows: int
     model_sha256: str | None = None  # empreinte de model.joblib, vérifiée avant chargement
+    # Distribution des variables à l'entraînement : référence du suivi de dérive (ADR-0014).
+    # Absente des modèles antérieurs à la v1.3.0 : la dérive n'est alors pas calculée.
+    reference_profile: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

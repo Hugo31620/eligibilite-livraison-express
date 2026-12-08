@@ -6,12 +6,15 @@ from collections.abc import Callable
 from typing import Any
 
 import pika
+from opentelemetry.trace import SpanKind, Status, StatusCode
 from pika.exceptions import AMQPError
 
 from eligibilite_livraison.abstractions.order_events import OrderEventPublisher
 from eligibilite_livraison.domain.errors import EventPublicationError
 from eligibilite_livraison.domain.events import OrderReceived
 from eligibilite_livraison.infrastructure.rabbitmq.topology import declare_topology
+from eligibilite_livraison.observability.metrics import EVENTS_PUBLISHED
+from eligibilite_livraison.observability.tracing import get_tracer, inject_context
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,26 @@ class RabbitMqOrderEventPublisher(OrderEventPublisher):
         self._channel: Any = None
 
     def publish(self, event: OrderReceived) -> None:
+        """Le message emporte le contexte de trace (``traceparent``) : le traitement côté
+        logisticien apparaît dans la même trace que la requête d'origine (ADR-0012)."""
+        with get_tracer().start_as_current_span(
+            f"{self._queue} publish",
+            kind=SpanKind.PRODUCER,
+            attributes={
+                "messaging.system": "rabbitmq",
+                "messaging.destination.name": self._queue,
+                "messaging.message.id": event.order_id,
+            },
+        ) as span:
+            try:
+                self._publish(event, dict(inject_context({})))
+            except EventPublicationError as error:
+                EVENTS_PUBLISHED.labels(outcome="error").inc()
+                span.set_status(Status(StatusCode.ERROR, str(error)))
+                raise
+            EVENTS_PUBLISHED.labels(outcome="ok").inc()
+
+    def _publish(self, event: OrderReceived, headers: dict[str, str]) -> None:
         body = event.model_dump_json().encode("utf-8")
         properties = pika.BasicProperties(
             content_type="application/json",
@@ -52,6 +75,7 @@ class RabbitMqOrderEventPublisher(OrderEventPublisher):
             message_id=event.order_id,
             type=event.event_type,
             timestamp=int(event.occurred_at.timestamp()),
+            headers=headers,
         )
         with self._lock:
             for attempt in (1, 2):

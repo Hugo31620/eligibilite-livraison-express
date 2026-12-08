@@ -16,6 +16,8 @@ TP « Industrialisation de l'IA dans le cloud » (YNOV M2 Data & IA) :
   prod, orchestration du réentraînement.
 - **Séances 5 et 6** : flux temps réel (RabbitMQ) et tableau de préparation des livraisons
   du jour pour le logisticien.
+- **Séance 7** : observabilité — métriques et SLO (Prometheus, Grafana), traces distribuées
+  (OpenTelemetry, Jaeger), journaux structurés (ELK) et suivi du modèle en production.
 
 Le notebook d'origine (`project_test_v1_final_final2.ipynb`) génère des données, les nettoie,
 entraîne une régression logistique et prédit. Ici, chaque responsabilité a son module, son
@@ -59,7 +61,7 @@ Configuration par variables d'environnement (voir `.env.example`) : `APP_ENV`, `
 Chaque version taggée est publiée sur le GitHub Container Registry :
 
 ```bash
-docker pull ghcr.io/hugo31620/eligibilite-livraison-express:1.2.0
+docker pull ghcr.io/hugo31620/eligibilite-livraison-express:1.3.0
 ```
 
 ### Avec Docker (topologie de production, ADR-0003 et ADR-0006)
@@ -94,6 +96,26 @@ docker compose -f docker-compose.test.yml down -v              # tout supprimer
 Le tableau attend que le modèle existe (étape `trainer`), puis se remplit au rythme du
 simulateur. Une commande envoyée par `POST /v1/orders` (proxy `:8081`) y apparaît aussi,
 dans la journée du jour.
+
+### Monitoring : métriques, traces et journaux (ADR-0011 à ADR-0014)
+
+La stack de monitoring se superpose à l'environnement de test :
+
+```powershell
+$f = "-f", "docker-compose.test.yml", "-f", "docker-compose.observability.yml"
+docker compose @f up -d --build                      # + Prometheus, Grafana, Jaeger
+docker compose @f --profile logs up -d               # + Elasticsearch, Logstash, Kibana (~1,5 Go)
+docker compose @f run --rm trainer                   # si le modèle n'existe pas encore
+start http://localhost:3000     # Grafana (admin / admin) : tableau « Livraison express »
+start http://localhost:9090     # Prometheus : cibles, règles et alertes SLO
+start http://localhost:16686    # Jaeger : traces API → RabbitMQ → logistique
+start http://localhost:5601     # Kibana : vue « Journaux livraison express »
+docker compose @f --profile logs down -v
+```
+
+Toute réponse de l'API porte un en-tête `X-Trace-Id` : il retrouve la trace dans Jaeger
+et les journaux de la requête dans Kibana (`trace_id : "…"`). Démarche de diagnostic et
+SLO : [docs/observability.md](docs/observability.md).
 
 ### Environnement de production
 
@@ -186,9 +208,21 @@ En prod, la collection `orders` est alimentée par l'ETL de l'entreprise, pas pa
 | Tests | Événements, tableau, flux ERP, adaptateurs RabbitMQ sans courtier, source MongoDB (`mongomock`), interface, et **vrai RabbitMQ** en CI (`RABBITMQ_TEST_URL`) |
 
 Volontairement **non fait** (YAGNI) : déploiement continu vers Azure, Airflow (une seule tâche,
-voir ADR-0009), `BlobModelRepository`, MLflow, historique des prédictions, `/metrics`
-(séance 7), persistance du tableau du logisticien et *transactional outbox* (limites
-documentées dans l'ADR-0010).
+voir ADR-0009), `BlobModelRepository`, MLflow, historique des prédictions, persistance du
+tableau du logisticien et *transactional outbox* (limites documentées dans l'ADR-0010).
+
+## Ce qui est livré (séance 7)
+
+| Élément | Solution technique |
+|---|---|
+| SLI / SLO | Disponibilité ≥ 99,5 %, latence p95 des prédictions < 200 ms, délai p95 du flux < 30 s ; alertes par consommation du budget d'erreur ([ADR-0011](docs/adr/ADR-0011-monitoring-metriques.md)) |
+| Métriques | `prometheus_client` : méthode RED par middleware ASGI, flux RabbitMQ, processus ; `GET /metrics` interne (le proxy renvoie 404) ; Prometheus + règles vérifiées par `promtool` en CI ; Grafana provisionné |
+| Traces | OpenTelemetry (W3C `traceparent`) propagé en HTTP **et dans les messages RabbitMQ** : une commande = une trace de l'API jusqu'au tableau du logisticien ; spans `model.predict` ; export OTLP vers Jaeger ([ADR-0012](docs/adr/ADR-0012-monitoring-traces.md)) |
+| Journaux | JSON sur une ligne avec `trace_id`, journal d'accès sans donnée personnelle, fichiers tournants bornés, Logstash → Elasticsearch → Kibana ([ADR-0013](docs/adr/ADR-0013-monitoring-journaux.md)) |
+| Suivi du modèle | Décisions, distribution des probabilités, **dérive PSI** par variable vs un profil d'entraînement enregistré avec le modèle, ROC AUC **réelle** recalculée par le retrainer et alerte à −5 points ([ADR-0014](docs/adr/ADR-0014-monitoring-performance-ml.md)) |
+
+Volontairement **non fait** : Alertmanager (notifications), instrumentation automatique de
+pymongo, sécurité Elasticsearch et ILM (test uniquement ; cible prod décrite dans l'ADR-0013).
 
 ## Architecture
 
@@ -196,7 +230,7 @@ documentées dans l'ADR-0010).
 src/eligibilite_livraison/
 ├── domain/            # Cœur métier : OrderFeatures, Prediction, OrderReceived, DeliveryTask...
 ├── abstractions/      # Ports (ABC) : OrderStore, ModelReader/Writer, DatasetSource, ApiKeyStore,
-│                      # OrderEventPublisher/Consumer, NewOrderSource
+│                      # OrderEventPublisher/Consumer, NewOrderSource, PredictionObserver
 ├── infrastructure/
 │   ├── dev/           # Adaptateurs locaux : SqliteOrderStore, FileModelRepository, JsonFileApiKeyStore
 │   ├── erp/           # Couche anti-corruption : format de l'ERP → vocabulaire du domaine
@@ -204,11 +238,14 @@ src/eligibilite_livraison/
 │   ├── rabbitmq/      # Flux temps réel : publieur, consommateur, files (ADR-0010)
 │   └── factory.py     # Choix des adaptateurs selon APP_ENV (dev → SQLite, test / prod → MongoDB)
 ├── data/              # SyntheticDatasetSource, étiquetage métier, règles qualité + nettoyage
-├── ml/                # Pipeline sklearn, métriques, TrainingService, RetrainingService
+├── ml/                # Pipeline sklearn, métriques, TrainingService, RetrainingService,
+│                      # dérive (PSI) et évaluation a posteriori
 ├── services/          # EligibilityPredictor, PredictorProvider, OrderCollectionService,
 │                      # AuthenticationService, model card, ErpOrderFeed, DeliveryBoard
 ├── api/               # App FastAPI, routes, schémas, erreurs, contrôle d'accès (security.py)
 ├── logistics_ui/      # Tableau du logisticien : consommateur RabbitMQ + page web (SSE)
+├── observability/     # Journaux JSON, traces OpenTelemetry, métriques Prometheus, middleware,
+│                      # suivi des prédictions (ADR-0011 à ADR-0014)
 ├── container.py       # Racine de composition (assemble les briques)
 ├── config.py          # Settings depuis l'environnement
 ├── cli.py             # express-train
@@ -278,10 +315,14 @@ connaît `domain`. L'API et les services ne savent jamais qu'il y a SQLite ou un
 | [0008](docs/adr/ADR-0008-source-donnees-erp-mongodb.md) | Données de l'ERP depuis MongoDB (base analytique) plutôt que PostgreSQL (production) |
 | [0009](docs/adr/ADR-0009-orchestration-reentrainement.md) | Réentraînement planifié par `express-retrain`, mise en service manuelle |
 | [0010](docs/adr/ADR-0010-streaming-preparation-livraisons.md) | Flux temps réel : micro-batching sur l'ERP, RabbitMQ Publisher / Consumer, tableau du logisticien |
+| [0011](docs/adr/ADR-0011-monitoring-metriques.md) | Monitoring — métriques : Prometheus + Grafana, SLI/SLO (cours 7 : ADR-0008) |
+| [0012](docs/adr/ADR-0012-monitoring-traces.md) | Monitoring — traces : OpenTelemetry + Jaeger (cours 7 : ADR-0009) |
+| [0013](docs/adr/ADR-0013-monitoring-journaux.md) | Monitoring — journaux : JSON + ELK (cours 7 : ADR-0010) |
+| [0014](docs/adr/ADR-0014-monitoring-performance-ml.md) | Monitoring — performance ML : dérive PSI + évaluation a posteriori (cours 7 : ADR-0011) |
 
 ## Tests
 
-`pytest` lance 299 tests :
+`pytest` lance 351 tests :
 
 - validation du contrat de commande et qualité des données ;
 - entraînement de bout en bout et adaptateurs de stockage ;
@@ -293,7 +334,10 @@ connaît `domain`. L'API et les services ne savent jamais qu'il y a SQLite ou un
 - traduction des données ERP, entraînement et prédiction sur ces données, réentraînement ;
 - contrat `OrderStore` sur SQLite, MongoDB en mémoire (`mongomock`) et vrai MongoDB ;
 - flux temps réel : format des messages, tableau du logisticien (tri, idempotence,
-  rétention), flux ERP (reprise après panne), adaptateurs RabbitMQ, interface web.
+  rétention), flux ERP (reprise après panne), adaptateurs RabbitMQ, interface web ;
+- observabilité : `/metrics`, cardinalité des routes, `X-Trace-Id` et propagation
+  `traceparent` (HTTP et RabbitMQ), journaux JSON corrélés, PSI et dérive, évaluation
+  a posteriori, réglages.
 
 Les tests sur un vrai MongoDB ou un vrai RabbitMQ ne tournent que si `MONGO_TEST_URI` ou
 `RABBITMQ_TEST_URL` est défini (CI, ou en local avec le compose de test :
