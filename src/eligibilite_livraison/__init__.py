@@ -1,4 +1,4 @@
 """Application d'éligibilité à la livraison express."""
 
 PROJECT_NAME = "eligibilite-livraison-express"
-__version__ = "1.3.0"
+__version__ = "1.4.0"
