@@ -8,6 +8,11 @@ l'application est indépendante de celle du modèle (`MODEL_VERSION`, ADR-0002).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-10
+
+Première version publiée sur `ghcr.io` depuis la 1.1.2 : elle contient aussi les
+nouveautés des sections 1.2.0 et 1.3.0, qui n'avaient pas été taguées.
+
 ### Added
 
 - `docs/architecture.md` : schémas des composants, de la supervision, des environnements et
@@ -19,6 +24,11 @@ l'application est indépendante de celle du modèle (`MODEL_VERSION`, ADR-0002).
   conservation, article 22, registre des traitements, plan d'action, AI Act.
 - `docs/grille-evaluation.md` : correspondance entre le barème et le dépôt.
 - CI : validation de la configuration nginx (`nginx -t`).
+
+### Fixed
+
+- `.env.prod.example` épinglait l'image `1.2.0`, jamais publiée : il pointe désormais
+  sur `1.4.0`, comme les valeurs par défaut des fichiers compose et le README.
 
 ### Security
 
@@ -209,7 +219,8 @@ Première version publiée : l'application est prête à être livrée sous form
 - Aucun secret ni fichier `.env` dans l'image Docker ; conteneur en lecture seule sans
   capacités Linux.
 
-[Unreleased]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.1.2...v1.4.0
 [1.3.0]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/Hugo31620/eligibilite-livraison-express/compare/v1.1.1...v1.1.2
