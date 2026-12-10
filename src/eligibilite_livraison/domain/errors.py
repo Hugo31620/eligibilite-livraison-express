@@ -29,6 +29,12 @@ class StorageError(DomainError):
     code = "storage_error"
 
 
+class EventPublicationError(DomainError):
+    """Le message n'a pas pu être confié au courtier de messages (ADR-0010)."""
+
+    code = "event_publication_error"
+
+
 class InvalidModelVersionError(DomainError):
     code = "invalid_model_version"
 

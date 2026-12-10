@@ -1,0 +1,196 @@
+# Stack de monitoring (ADR-0011 à ADR-0014), à superposer à l'environnement de TEST :
+#
+#   api, logistics, erp-feed, retrainer
+#     │ GET /metrics (réseau interne) ──────────► Prometheus :9090 ──► Grafana :3000
+#     │ spans OTLP/HTTP (traceparent propagé) ──► Jaeger :16686
+#     └ journaux JSON (volume app_logs) ─────────► Logstash ─► Elasticsearch ─► Kibana :5601
+#                                                  (profil « logs » : ~1,5 Go de RAM)
+#
+# Usage (depuis la racine du dépôt) :
+#   docker compose -f docker-compose.test.yml -f docker-compose.observability.yml up -d --build
+#   docker compose -f docker-compose.test.yml -f docker-compose.observability.yml \
+#     --profile logs up -d                                   # + ELK (journaux dans Kibana)
+#
+#   http://localhost:3000   Grafana (admin / GRAFANA_ADMIN_PASSWORD, « admin » par défaut)
+#   http://localhost:9090   Prometheus (cibles, règles et alertes SLO)
+#   http://localhost:16686  Jaeger (traces API → RabbitMQ → logistique)
+#   http://localhost:5601   Kibana (vue de données « app-logs-* » créée automatiquement)
+#
+# Toutes les interfaces sont liées à 127.0.0.1 : rien n'est ouvert sur le réseau.
+# Environnement de test uniquement : sécurité Elasticsearch désactivée comme en cours
+# (en production : voir ADR-0013).
+
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+
+x-observed-env: &observed-env
+  LOG_FORMAT: json
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  TRACE_SAMPLE_RATIO: "1.0"                  # test : tout tracer ; en prod : 0.1 (ADR-0012)
+
+services:
+  # ─────────────── Application : branchement sur la stack (surcharges) ───────────────
+  api:
+    environment:
+      <<: *observed-env
+      LOG_FILE: /app/logs/api.log
+    volumes:
+      - app_logs:/app/logs
+
+  logistics:
+    environment:
+      <<: *observed-env
+      LOG_FILE: /app/logs/logistics.log
+    volumes:
+      - app_logs:/app/logs
+
+  erp-feed:
+    environment:
+      <<: *observed-env
+      LOG_FILE: /app/logs/erp-feed.log
+      METRICS_PORT: "9100"                   # pas de serveur HTTP : /metrics dédié
+    volumes:
+      - app_logs:/app/logs
+
+  retrainer:
+    environment:
+      <<: *observed-env
+      LOG_FILE: /app/logs/retrainer.log
+      METRICS_PORT: "9100"
+    volumes:
+      - app_logs:/app/logs
+
+  # ─────────────────────────────── Métriques ───────────────────────────────
+  prometheus:
+    <<: *hardened
+    image: prom/prometheus:v3.2.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d     # test : 7 jours suffisent (coût du stockage)
+    volumes:
+      - ./deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/observability/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus_data:/prometheus
+    read_only: true
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    networks: [backend, monitoring]          # backend : pour lire /metrics des services
+
+  grafana:
+    <<: *hardened
+    image: grafana/grafana:11.5.2
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}   # test uniquement
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on: [prometheus]
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    networks: [monitoring]
+
+  # ──────────────────────────────── Traces ────────────────────────────────
+  # Jaeger v2 « tout-en-un » : récepteur OTLP (4317 gRPC, 4318 HTTP), stockage en mémoire, UI.
+  jaeger:
+    <<: *hardened
+    image: jaegertracing/jaeger:2.4.0
+    environment:
+      JAEGER_LISTEN_HOST: 0.0.0.0            # récepteurs OTLP joignables depuis le réseau Docker
+    read_only: true
+    tmpfs: [/tmp]
+    expose: ["4318"]                         # OTLP/HTTP : réseau interne seulement
+    ports:
+      - "127.0.0.1:${JAEGER_UI_PORT:-16686}:16686"
+    networks: [backend, monitoring]
+
+  # ─────────────────────── Journaux : stack ELK (profil « logs ») ───────────────────────
+  elasticsearch:
+    <<: *hardened
+    profiles: [logs]
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.2
+    cap_drop: []                             # Elasticsearch ajuste ses limites au démarrage
+    environment:
+      discovery.type: single-node            # pas de cluster
+      xpack.security.enabled: "false"        # comme en cours, pour le TP (test uniquement)
+      ES_JAVA_OPTS: -Xms512m -Xmx512m        # RAM limitée à 512 Mo
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health | grep -qv '\"status\":\"red\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks: [monitoring]
+
+  logstash:
+    <<: *hardened
+    profiles: [logs]
+    image: docker.elastic.co/logstash/logstash:8.17.2
+    environment:
+      LS_JAVA_OPTS: -Xms256m -Xmx256m
+      XPACK_MONITORING_ENABLED: "false"
+    volumes:
+      - ./deploy/observability/logstash/pipeline:/usr/share/logstash/pipeline:ro
+      - app_logs:/var/log/app:ro             # lecture seule : Logstash ne touche pas aux logs
+      - logstash_data:/usr/share/logstash/data   # position de lecture (sincedb)
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    networks: [monitoring]
+
+  kibana:
+    <<: *hardened
+    profiles: [logs]
+    image: docker.elastic.co/kibana/kibana:8.17.2
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      TELEMETRY_OPTIN: "false"
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:5601/api/status | grep -q available"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    ports:
+      - "127.0.0.1:${KIBANA_PORT:-5601}:5601"
+    networks: [monitoring]
+
+  # Crée une fois la vue de données « app-logs-* » dans Kibana (idempotent), puis s'arrête.
+  kibana-setup:
+    profiles: [logs]
+    image: curlimages/curl:8.12.1
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      kibana: { condition: service_healthy }
+    command:
+      - -sS
+      - -X
+      - POST
+      - http://kibana:5601/api/data_views/data_view
+      - -H
+      - "kbn-xsrf: true"
+      - -H
+      - "Content-Type: application/json"
+      - -d
+      - '{"data_view":{"id":"app-logs","title":"app-logs-*","name":"Journaux livraison express","timeFieldName":"@timestamp"},"override":true}'
+    networks: [monitoring]
+
+volumes:
+  app_logs:
+  prometheus_data:
+  grafana_data:
+  es_data:
+  logstash_data:
+
+networks:
+  monitoring:

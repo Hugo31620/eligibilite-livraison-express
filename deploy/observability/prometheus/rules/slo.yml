@@ -1,0 +1,124 @@
+# SLI / SLO de l'application (ADR-0011) et suivi du modèle (ADR-0014).
+#
+# | SLI                       | SLO                                   | Alerte                   |
+# |---------------------------|---------------------------------------|--------------------------|
+# | Disponibilité de l'API    | ≥ 99,5 % de réponses non 5xx (30 j)   | ExpressApiErrorBudgetBurn |
+# | Latence des prédictions   | p95 < 200 ms                          | ExpressPredictionLatency |
+# | Fraîcheur du flux         | p95 < 30 s entre commande et tableau  | ExpressStreamDelay       |
+#
+# Peu de SLO, tous liés à l'utilisateur (cours 7 : « ne tombez pas dans le piège »).
+
+groups:
+  - name: express-sli
+    rules:
+      - record: express:http_requests:rate5m
+        expr: sum by (job) (rate(http_requests_total{route!="/metrics"}[5m]))
+      - record: express:http_errors:rate5m
+        expr: sum by (job) (rate(http_requests_total{route!="/metrics", status=~"5.."}[5m]))
+      - record: express:availability:ratio_rate5m
+        expr: 1 - (express:http_errors:rate5m / express:http_requests:rate5m)
+      - record: express:prediction_latency:p95_5m
+        expr: >
+          histogram_quantile(0.95, sum by (le) (
+            rate(http_request_duration_seconds_bucket{job="express-api", route=~"/v1/predictions.*"}[5m])
+          ))
+      - record: express:stream_delay:p95_10m
+        expr: >
+          histogram_quantile(0.95, sum by (le) (
+            rate(express_event_delivery_delay_seconds_bucket[10m])
+          ))
+
+  - name: express-slo-alerts
+    rules:
+      - alert: ExpressServiceDown
+        expr: up{job=~"express-.*"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} ne répond plus à Prometheus"
+          description: "Cible {{ $labels.instance }} injoignable depuis 1 min (conteneur arrêté ?)."
+
+      # Budget d'erreur de 0,5 % : on alerte s'il est consommé 14 fois trop vite (sur 1 h,
+      # confirmé sur 5 min) — méthode « burn rate » du SRE, peu de faux positifs.
+      - alert: ExpressApiErrorBudgetBurn
+        expr: >
+          (sum(rate(http_requests_total{job="express-api", status=~"5.."}[1h]))
+            / sum(rate(http_requests_total{job="express-api"}[1h])) > 14 * 0.005)
+          and
+          (sum(rate(http_requests_total{job="express-api", status=~"5.."}[5m]))
+            / sum(rate(http_requests_total{job="express-api"}[5m])) > 14 * 0.005)
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Trop d'erreurs 5xx sur l'API (SLO disponibilité 99,5 %)"
+          description: "Ouvrir une trace en erreur dans Jaeger, puis ses logs (trace_id) dans Kibana."
+
+      - alert: ExpressPredictionLatency
+        expr: express:prediction_latency:p95_5m > 0.2
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p95 des prédictions au-dessus de 200 ms ({{ $value | humanizeDuration }})"
+          description: "Comparer le span model.predict au span HTTP dans Jaeger pour situer le bouchon."
+
+      - alert: ExpressStreamDelay
+        expr: express:stream_delay:p95_10m > 30
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Les commandes arrivent avec retard chez le logisticien (p95 > 30 s)"
+
+      - alert: ExpressStreamDeadLetters
+        expr: increase(express_events_consumed_total{outcome="dead_letter"}[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Commande(s) écartée(s) vers orders.incoming.dead"
+          description: "Voir la console RabbitMQ et les logs du service logistics."
+
+      - alert: ExpressQueueBacklog
+        expr: sum(rabbitmq_queue_messages_ready) > 100
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Plus de 100 commandes en attente dans RabbitMQ (consommateur arrêté ?)"
+
+      - alert: ExpressErpFeedFailing
+        expr: increase(express_erp_feed_polls_total{outcome="error"}[10m]) > 3
+        labels: { severity: warning }
+        annotations:
+          summary: "Le flux ERP échoue de façon répétée (MongoDB ou RabbitMQ injoignable)"
+
+  - name: express-ml-alerts
+    rules:
+      - alert: ExpressFeatureDrift
+        expr: max by (model_version, feature) (express_feature_drift_psi) > 0.2
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "Dérive forte de {{ $labels.feature }} (PSI {{ $value | printf \"%.2f\" }})"
+          description: "Les commandes ne ressemblent plus à l'entraînement : surveiller la performance réelle."
+
+      - alert: ExpressModelDegraded
+        expr: >
+          max by (model_version) (express_model_training_metric{metric="roc_auc"})
+          - on (model_version)
+          max by (model_version) (express_model_evaluation_metric{metric="roc_auc"})
+          > 0.05
+        labels: { severity: critical }
+        annotations:
+          summary: "Le modèle {{ $labels.model_version }} a perdu plus de 5 points de ROC AUC"
+          description: "Valider le modèle réentraîné puis basculer MODEL_VERSION (ADR-0005, ADR-0009)."
+
+      - alert: ExpressDecisionRateShift
+        expr: >
+          abs(
+            sum by (model_version) (rate(express_predictions_total{decision="oui"}[1h]))
+            / sum by (model_version) (rate(express_predictions_total[1h]))
+            -
+            sum by (model_version) (rate(express_predictions_total{decision="oui"}[7d]))
+            / sum by (model_version) (rate(express_predictions_total[7d]))
+          ) > 0.15
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "La part de « oui » s'écarte de plus de 15 points de sa moyenne sur 7 jours"

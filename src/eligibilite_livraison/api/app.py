@@ -3,7 +3,6 @@
 Lancement : ``uvicorn eligibilite_livraison.api.app:create_app --factory``
 """
 
-import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -13,8 +12,11 @@ from eligibilite_livraison import PROJECT_NAME, __version__
 from eligibilite_livraison.api.errors import register_error_handlers
 from eligibilite_livraison.api.routes import health, model, orders, predictions
 from eligibilite_livraison.container import AppContainer, build_container
+from eligibilite_livraison.observability import setup_observability
+from eligibilite_livraison.observability.metrics import metrics_endpoint, register_app_info
+from eligibilite_livraison.observability.middleware import ObservabilityMiddleware
 
-_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+SERVICE_NAME = "express-api"
 _TAGS = [
     {"name": "health", "description": "Sonde de vivacité et de disponibilité"},
     {"name": "orders", "description": "Collecte des commandes"},
@@ -25,8 +27,9 @@ _TAGS = [
 
 def create_app(container: AppContainer | None = None) -> FastAPI:
     """Crée l'application. Les tests injectent leur propre ``container``."""
-    logging.basicConfig(level=logging.INFO, format=_LOG_FORMAT)
     container = container or build_container()
+    setup_observability(container.settings, SERVICE_NAME)
+    register_app_info(container.settings.env)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -49,4 +52,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     register_error_handlers(app)
     for module in (health, orders, predictions, model):
         app.include_router(module.router)
+    # Réseau interne uniquement : le proxy ne route pas /metrics (ADR-0006, ADR-0011).
+    app.add_route("/metrics", metrics_endpoint, include_in_schema=False)
+    app.add_middleware(ObservabilityMiddleware)
     return app

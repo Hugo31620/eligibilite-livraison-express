@@ -37,14 +37,23 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
-    # Vrai MongoDB pour les tests de contrat et l'entraînement de bout en bout (ADR-0008).
+    # Vrai MongoDB pour les tests de contrat et l'entraînement de bout en bout (ADR-0008),
+    # vrai RabbitMQ pour le flux temps réel (ADR-0010).
     services:
       mongodb:
         image: mongo:8
         ports: ["27017:27017"]
+      rabbitmq:
+        image: rabbitmq:4.4-management
+        ports: ["5672:5672"]
+        env:
+          # « guest » est refusé hors du conteneur : compte de test dédié.
+          RABBITMQ_DEFAULT_USER: ci
+          RABBITMQ_DEFAULT_PASS: ci
     env:
       # 127.0.0.1 et non localhost : sur le runner, localhost peut se résoudre en ::1 (IPv6).
       MONGO_TEST_URI: mongodb://127.0.0.1:27017
+      RABBITMQ_TEST_URL: amqp://ci:ci@127.0.0.1:5672/%2F
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -72,11 +81,28 @@ jobs:
           else:
               raise SystemExit("MongoDB injoignable après 60 s")
           PY
-      - name: Diagnostic du service MongoDB
+      - name: Attendre que RabbitMQ réponde
+        run: |
+          python - <<'PY'
+          import os, time
+          import pika
+          parameters = pika.URLParameters(os.environ["RABBITMQ_TEST_URL"])
+          for attempt in range(45):
+              try:
+                  pika.BlockingConnection(parameters).close()
+                  print(f"RabbitMQ prêt après {attempt * 2} s")
+                  break
+              except Exception:
+                  time.sleep(2)
+          else:
+              raise SystemExit("RabbitMQ injoignable après 90 s")
+          PY
+      - name: Diagnostic des services MongoDB et RabbitMQ
         if: failure()
         run: |
           docker ps -a
           docker logs --tail 80 "${{ job.services.mongodb.id }}" || true
+          docker logs --tail 80 "${{ job.services.rabbitmq.id }}" || true
       - name: Lancer pytest
         run: pytest -q --junitxml=pytest-report.xml
       - name: Publier le rapport de tests
@@ -108,11 +134,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
 
-      - name: Valider les fichiers docker compose (dev, test, prod)
+      - name: Valider les fichiers docker compose (dev, test, prod, monitoring)
         run: |
           docker compose -f docker-compose.yml config -q
           docker compose -f docker-compose.test.yml config -q
           docker compose -f docker-compose.prod.yml --env-file .env.prod.example config -q
+          docker compose -f docker-compose.test.yml -f docker-compose.observability.yml \
+            --profile logs config -q
+
+      - name: Valider la configuration nginx (proxy, journal d'accès anonymisé)
+        run: |
+          docker run --rm --add-host api:127.0.0.1 \
+            -v "$PWD/deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            nginxinc/nginx-unprivileged:1.27-alpine nginx -t
+
+      - name: Valider la configuration Prometheus et les règles SLO (promtool)
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/deploy/observability/prometheus:/etc/prometheus:ro" \
+            prom/prometheus:v3.2.1 check config /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/deploy/observability/prometheus/rules:/rules:ro" \
+            prom/prometheus:v3.2.1 check rules /rules/slo.yml
 
       - name: Étape « test » — pytest et ruff dans l'image
         uses: docker/build-push-action@v6

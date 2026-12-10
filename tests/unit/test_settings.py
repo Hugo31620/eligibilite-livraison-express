@@ -87,3 +87,83 @@ def test_the_application_can_never_write_into_the_erp_collection():
 def test_invalid_row_counts_are_rejected(name, value):
     with pytest.raises(ConfigurationError):
         Settings.from_env({name: value})
+
+
+def test_streaming_is_disabled_without_a_broker_url():
+    settings = Settings.from_env({"RABBITMQ_URL": ""})
+    assert settings.rabbitmq_url is None
+    assert settings.rabbitmq_queue == "orders.incoming"
+    with pytest.raises(ConfigurationError, match="RABBITMQ_URL"):
+        settings.require_rabbitmq_url()
+
+
+def test_streaming_settings_come_from_the_environment():
+    settings = Settings.from_env(
+        {
+            "RABBITMQ_URL": "amqp://user:Secret-Courtier@rabbitmq:5672/%2F",
+            "RABBITMQ_QUEUE": "orders.test",
+            "ERP_FEED_INTERVAL_SECONDS": "2",
+            "LOGISTICS_DAYS_KEPT": "3",
+        }
+    )
+    assert settings.require_rabbitmq_url().startswith("amqp://")
+    assert settings.rabbitmq_queue == "orders.test"
+    assert (settings.erp_feed_interval_seconds, settings.logistics_days_kept) == (2, 3)
+    assert "Secret-Courtier" not in repr(settings)
+
+
+@pytest.mark.parametrize("name", ["ERP_FEED_INTERVAL_SECONDS", "LOGISTICS_DAYS_KEPT"])
+def test_invalid_streaming_counts_are_rejected(name):
+    with pytest.raises(ConfigurationError):
+        Settings.from_env({name: "0"})
+
+
+def test_empty_queue_name_is_rejected():
+    with pytest.raises(ConfigurationError, match="RABBITMQ_QUEUE"):
+        Settings.from_env({"RABBITMQ_QUEUE": " "})
+
+
+# ───────────────────────── observabilité (ADR-0011 à 0014) ─────────────────────────
+def test_observability_settings_from_environment():
+    settings = Settings.from_env(
+        {
+            "LOG_LEVEL": "debug",
+            "LOG_FORMAT": "JSON",
+            "LOG_FILE": "/app/logs/api.log",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://jaeger:4318",
+            "TRACE_SAMPLE_RATIO": "0.25",
+            "METRICS_PORT": "9100",
+            "DRIFT_WINDOW_SIZE": "1000",
+        }
+    )
+    assert settings.log_level == "DEBUG"
+    assert settings.log_format == "json"
+    assert settings.log_file == Path("/app/logs/api.log")
+    assert settings.otlp_endpoint == "http://jaeger:4318"
+    assert settings.trace_sample_ratio == 0.25
+    assert settings.metrics_port == 9100
+    assert settings.drift_window_size == 1000
+
+
+def test_observability_is_quiet_by_default():
+    settings = Settings.from_env({})
+    assert settings.log_format == "text"
+    assert settings.log_file is None
+    assert settings.otlp_endpoint is None  # aucune trace exportée en dev
+    assert settings.metrics_port is None
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [
+        {"LOG_FORMAT": "xml"},
+        {"LOG_LEVEL": "bavard"},
+        {"TRACE_SAMPLE_RATIO": "1.5"},
+        {"TRACE_SAMPLE_RATIO": "beaucoup"},
+        {"METRICS_PORT": "70000"},
+        {"DRIFT_WINDOW_SIZE": "0"},
+    ],
+)
+def test_invalid_observability_settings_are_rejected(environ):
+    with pytest.raises(ConfigurationError):
+        Settings.from_env(environ)

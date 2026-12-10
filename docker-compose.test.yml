@@ -1,9 +1,14 @@
-# Environnement de TEST (ADR-0008) : l'application branchée sur la base analytique MongoDB,
-# alimentée par le simulateur ERP fourni (erp/). Données fictives uniquement.
+# Environnement de TEST (ADR-0008, ADR-0010) : l'application branchée sur la base analytique
+# MongoDB, alimentée par le simulateur ERP fourni (erp/). Données fictives uniquement.
 #
 #   simulateur ERP ──► postgres (prod ERP, jamais lue par l'app)
-#                 └──► mongodb (base analytique) ──► trainer (express-train)
-#                                                └──► api ◄── proxy :8081 ◄── vous
+#                 └──► mongodb (base analytique) ──► trainer / retrainer (express-train)
+#                                │               └──► api ◄── proxy :8081 ◄── vous
+#                                │                     │ POST /v1/orders
+#                       erp-feed (micro-batch)         ▼
+#                                └──────────────► rabbitmq (orders.incoming)
+#                                                      ▼
+#                                     logistics :8090 (tableau du logisticien) ◄── vous
 #
 # Usage (depuis la racine du dépôt) :
 #   express-apikey create --name testeur --role admin --days 7   # crée secrets/api_keys.json
@@ -12,6 +17,8 @@
 #   docker compose -f docker-compose.test.yml run --rm trainer   # entraîne sur les données ERP
 #   docker compose -f docker-compose.test.yml logs -f retrainer  # réentraînement automatique
 #   curl http://localhost:8081/health/ready
+#   http://localhost:8090                                        # tableau du logisticien (live)
+#   http://localhost:15672                                       # console RabbitMQ
 #   docker compose -f docker-compose.test.yml down -v            # tout supprimer, données comprises
 
 name: livraison-express-test
@@ -20,7 +27,7 @@ x-app: &app
   build:
     context: .
     target: prod
-  image: ghcr.io/hugo31620/eligibilite-livraison-express:${APP_VERSION:-1.1.2}
+  image: ghcr.io/hugo31620/eligibilite-livraison-express:${APP_VERSION:-1.4.0}
   read_only: true
   tmpfs: [/tmp]
   cap_drop: [ALL]
@@ -32,6 +39,11 @@ x-app-env: &app-env
   # Base de test sans mot de passe, sur un réseau interne : jamais d'URI de prod ici.
   MONGO_URI: mongodb://mongodb:27017
   MONGO_DATABASE: livraison_express
+
+# Flux temps réel (ADR-0010) : seulement pour les services qui publient ou consomment.
+x-broker-env: &broker-env
+  RABBITMQ_URL: amqp://livraison:livraison@rabbitmq:5672/%2F   # identifiants de test
+  RABBITMQ_QUEUE: orders.incoming
 
 services:
   # ─────────── Systèmes externes simulés (fournis par l'intervenant, erp/) ───────────
@@ -79,6 +91,25 @@ services:
       mongodb: { condition: service_healthy }
     networks: [erp]
 
+  # Courtier de messages du flux temps réel (ADR-0010). Image indiquée dans le cours.
+  rabbitmq:
+    image: rabbitmq:4.4-management
+    environment:
+      # « guest » n'est autorisé qu'en local au conteneur : compte de test dédié.
+      RABBITMQ_DEFAULT_USER: livraison
+      RABBITMQ_DEFAULT_PASS: livraison
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:${RABBITMQ_UI_PORT:-15672}:15672"   # console d'administration (local)
+      - "127.0.0.1:${RABBITMQ_PORT:-5673}:5672"        # pytest en local (RABBITMQ_TEST_URL)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+    networks: [backend]
+
   # ─────────────────────────────── Application ───────────────────────────────
   trainer:
     <<: *app
@@ -114,7 +145,7 @@ services:
   api:
     <<: *app
     environment:
-      <<: *app-env
+      <<: [*app-env, *broker-env]            # POST /v1/orders publie dans le flux
       EXPOSE_API_DOCS: "true"                # /docs autorisé en test, jamais en prod
     volumes:
       - artifacts:/app/artifacts:ro
@@ -122,6 +153,41 @@ services:
     expose: ["8000"]
     depends_on:
       mongodb: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    networks: [backend]
+    restart: unless-stopped
+
+  # Publieur (ADR-0010) : nouvelles commandes de l'ERP → RabbitMQ, par micro-batch.
+  erp-feed:
+    <<: *app
+    command: ["express-erp-feed", "--watch"]
+    healthcheck: { disable: true }         # pas de serveur HTTP dans ce conteneur
+    environment:
+      <<: [*app-env, *broker-env]
+      ERP_FEED_INTERVAL_SECONDS: ${ERP_FEED_INTERVAL_SECONDS:-2}
+    depends_on:
+      mongodb: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    networks: [backend]
+    restart: unless-stopped
+
+  # Consommateur (ADR-0010) : tableau de préparation du logisticien, mis à jour en direct.
+  # N'a besoin que du modèle et du courtier : aucun accès à MongoDB.
+  logistics:
+    <<: *app
+    command: ["uvicorn", "eligibilite_livraison.logistics_ui.app:create_app", "--factory",
+              "--host", "0.0.0.0", "--port", "8000", "--no-server-header",
+              "--no-access-log"]
+    environment:
+      <<: *broker-env
+      APP_ENV: test
+      MODEL_VERSION: ${MODEL_VERSION:-1.0.0}
+    volumes:
+      - artifacts:/app/artifacts:ro
+    ports:
+      - "127.0.0.1:${LOGISTICS_PORT:-8090}:8000"   # poste du logisticien (local uniquement)
+    depends_on:
+      rabbitmq: { condition: service_healthy }
     networks: [backend]
     restart: unless-stopped
 
@@ -142,6 +208,7 @@ services:
 volumes:
   erp_postgres:
   erp_mongo:
+  rabbitmq_data:
   artifacts:
 
 networks:
