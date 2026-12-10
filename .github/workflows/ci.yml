@@ -142,6 +142,12 @@ jobs:
           docker compose -f docker-compose.test.yml -f docker-compose.observability.yml \
             --profile logs config -q
 
+      - name: Valider la configuration nginx (proxy, journal d'accès anonymisé)
+        run: |
+          docker run --rm --add-host api:127.0.0.1 \
+            -v "$PWD/deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            nginxinc/nginx-unprivileged:1.27-alpine nginx -t
+
       - name: Valider la configuration Prometheus et les règles SLO (promtool)
         run: |
           docker run --rm --entrypoint promtool \

@@ -23,6 +23,18 @@ Le notebook d'origine (`project_test_v1_final_final2.ipynb`) génère des donné
 entraîne une régression logistique et prédit. Ici, chaque responsabilité a son module, son
 test, et l'ensemble est exposé en HTTP conformément au contrat [`openapi.yml`](openapi.yml).
 
+## Documentation
+
+| Document | Contenu |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | Schémas des composants (API, bases, RabbitMQ, jobs), de la supervision et des environnements |
+| [docs/ci-cd.md](docs/ci-cd.md) | Pipeline du commit à la production : CI, image Docker, publication, Blue/Green, tests ETL |
+| [docs/adr/](docs/adr/) | 14 décisions d'architecture (stockage, déploiement, sécurité, flux, monitoring) |
+| [docs/observability.md](docs/observability.md) | SLO, diagnostic alerte → trace → journaux |
+| [docs/budget.md](docs/budget.md) | Estimation du coût mensuel sur Azure et leviers d'économie |
+| [docs/rgpd.md](docs/rgpd.md) | Données traitées, conformité RGPD, durées de conservation, AI Act |
+| [docs/grille-evaluation.md](docs/grille-evaluation.md) | Correspondance entre le barème et les preuves du dépôt |
+
 ## Démarrage rapide
 
 Prérequis : Python 3.10+.
@@ -224,7 +236,19 @@ tableau du logisticien et *transactional outbox* (limites documentées dans l'AD
 Volontairement **non fait** : Alertmanager (notifications), instrumentation automatique de
 pymongo, sécurité Elasticsearch et ILM (test uniquement ; cible prod décrite dans l'ADR-0013).
 
+## Ce qui est livré (séance 8)
+
+| Élément | Solution technique |
+|---|---|
+| Schéma d'architecture | [docs/architecture.md](docs/architecture.md) : composants, supervision, environnements, cible Azure (Mermaid, validé) |
+| Documentation de la CI/CD | [docs/ci-cd.md](docs/ci-cd.md) : chemin complet du commit à la prod, jobs, tests ETL, secrets |
+| Estimation budgétaire | [docs/budget.md](docs/budget.md) : ≈ 108 $ / mois en production, ≈ 5 $ en test, leviers chiffrés |
+| RGPD et normes | [docs/rgpd.md](docs/rgpd.md) ; journal d'accès nginx à **IP tronquée** (IPv4 /24, IPv6 /48), refus de débit sans IP dans le journal d'erreurs, `nginx -t` en CI |
+
 ## Architecture
+
+Schéma des composants et des flux : [docs/architecture.md](docs/architecture.md).
+Organisation du code :
 
 ```text
 src/eligibilite_livraison/

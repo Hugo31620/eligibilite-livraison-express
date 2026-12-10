@@ -8,6 +8,24 @@ l'application est indépendante de celle du modèle (`MODEL_VERSION`, ADR-0002).
 
 ## [Unreleased]
 
+### Added
+
+- `docs/architecture.md` : schémas des composants, de la supervision, des environnements et
+  de la cible Azure.
+- `docs/ci-cd.md` : chemin du commit à la production, jobs de CI, tests de la pipeline de
+  données, secrets, Blue/Green.
+- `docs/budget.md` : estimation du coût mensuel (test et production) et leviers chiffrés.
+- `docs/rgpd.md` : inventaire des données, principes de l'article 5, durées de
+  conservation, article 22, registre des traitements, plan d'action, AI Act.
+- `docs/grille-evaluation.md` : correspondance entre le barème et le dépôt.
+- CI : validation de la configuration nginx (`nginx -t`).
+
+### Security
+
+- Journal d'accès nginx : adresse IP **tronquée** (IPv4 /24, IPv6 /48), sans User-Agent ni
+  paramètres de requête. Les refus de limitation de débit ne sont plus écrits avec l'IP
+  complète dans le journal d'erreurs.
+
 ## [1.3.0] - 2026-12-08
 
 ### Added
